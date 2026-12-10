@@ -1,7 +1,13 @@
 name: Android APK Build
 
-"on":
+on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -22,8 +28,8 @@ jobs:
 
       - name: Extract Android project
         run: |
-          mkdir project
-          unzip -q *.zip -d project
+          cd project/FutbolAnalizAndroid
+          chmod +x gradlew
 
       - name: Build APK with retry
         run: |
@@ -32,23 +38,26 @@ jobs:
           for attempt in 1 2 3 4; do
             echo "Build attempt $attempt"
 
-            if gradle assembleDebug; then
-              echo "Build successful"
-              exit 0
+            if ./gradlew --no-daemon \
+              -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
+              assembleDebug; then
+              echo "BUILD SUCCESSFUL"
+              break
             fi
 
-            if [ "$attempt" -lt 4 ]; then
-              wait_time=$((attempt * 60))
-              echo "Build failed. Waiting ${wait_time} seconds..."
-              sleep "$wait_time"
+            if [ "$attempt" -eq 4 ]; then
+              echo "Build failed after 4 attempts"
+              exit 1
             fi
+
+            echo "Retrying in 30 seconds..."
+            sleep 30
           done
-
-          echo "Build failed after 4 attempts"
-          exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: futbol-analiz-apk
+          name: FutbolAnaliz-APK
           path: project/FutbolAnalizAndroid/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
