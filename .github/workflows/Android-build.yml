@@ -1,6 +1,6 @@
 name: Android APK Build
 
-on:
+"on":
   workflow_dispatch:
   push:
     branches:
@@ -17,47 +17,144 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Gradle Cache
+      - name: Setup Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Extract Android project
+      - name: Find and extract Android project
+        shell: bash
         run: |
-          cd project/FutbolAnalizAndroid
-          chmod +x gradlew
+          set -euo pipefail
+
+          ARCHIVE=$(find . -maxdepth 1 -type f \
+            -iname 'FutbolAnalizAndroid*.zip' -print -quit)
+
+          if [ -z "$ARCHIVE" ]; then
+            echo "Android project ZIP not found"
+            exit 1
+          fi
+
+          EXTRACT_DIR="$RUNNER_TEMP/futbol-project"
+
+          mkdir -p "$EXTRACT_DIR"
+          unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+
+          SETTINGS_FILE=$(find "$EXTRACT_DIR" -type f \
+            -name settings.gradle -print -quit)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "settings.gradle not found"
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "Android app build.gradle not found"
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          echo "Project found at: $PROJECT_DIR"
+
+      - name: Fix Java and Kotlin targets
+        run: |
+          python3 - "$PROJECT_DIR/app/build.gradle" <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+
+          additions = []
+
+          if "compileOptions {" not in source:
+              additions.append("""
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              """)
+
+          if "kotlinOptions {" not in source:
+              additions.append("""
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+              """)
+
+          if additions:
+              match = re.search(r'(?m)^android\\s*\\{', source)
+
+              if not match:
+                  raise SystemExit("Android configuration block not found")
+
+              source = (
+                  source[:match.end()]
+                  + "\\n"
+                  + "\\n".join(additions)
+                  + source[match.end():]
+              )
+
+          path.write_text(source)
+          print("Java and Kotlin targets configured for JVM 17")
+          PY
 
       - name: Build APK with retry
+        shell: bash
         run: |
-          cd project/FutbolAnalizAndroid
+          set -euo pipefail
 
-          for attempt in 1 2 3 4; do
-            echo "Build attempt $attempt"
+          cd "$PROJECT_DIR"
 
-            if ./gradlew --no-daemon \
-              -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" \
-              assembleDebug; then
-              echo "BUILD SUCCESSFUL"
+          SUCCESS=0
+
+          for ATTEMPT in 1 2 3; do
+            echo "Build attempt $ATTEMPT"
+
+            if gradle --no-daemon assembleDebug; then
+              SUCCESS=1
               break
             fi
 
-            if [ "$attempt" -eq 4 ]; then
-              echo "Build failed after 4 attempts"
-              exit 1
+            if [ "$ATTEMPT" -lt 3 ]; then
+              WAIT=$((ATTEMPT * 60))
+              echo "Retrying after ${WAIT} seconds"
+              sleep "$WAIT"
             fi
-
-            echo "Retrying in 30 seconds..."
-            sleep 30
           done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "APK build failed"
+            exit 1
+          fi
+
+      - name: Prepare APK
+        run: |
+          mkdir -p output
+
+          find "$PROJECT_DIR/app/build/outputs/apk/debug" \
+            -maxdepth 1 -type f -name '*.apk' \
+            -exec cp {} output/ \\;
+
+          if [ -z "$(find output -name '*.apk' -print -quit)" ]; then
+            echo "APK file not found"
+            exit 1
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: FutbolAnaliz-APK
-          path: project/FutbolAnalizAndroid/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
+          path: output/*.apk
           retention-days: 7
+          if-no-files-found: error
